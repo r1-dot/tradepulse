@@ -320,6 +320,15 @@ Scan all ~669 Binance USDT tokens across 15 timeframes (1s, 5s, 15s, 30s, 1m, 5m
 - Verified: slip OFF→0.0 / ON→0.0005; 55 order-path unit tests pass; toggle renders OFF by default.
 
 
+## Feature (2026-06) — Liquidation Levels (Coinglass) in the Alert History panel
+- New "Liquidation" tab in the Alert History panel. Per top-volume coin it shows the nearest liquidation cluster ABOVE and BELOW price (price + % distance + liquidation **intensity** + leverage tier) and a LONG/SHORT read: nearest side wins (upper closer → LONG, lower closer → SHORT). Display only (not wired to auto-trade yet).
+- Data: Coinglass `/api/futures/liquidation/map` (base `open-api-v4.coinglass.com`, header `CG-API-KEY`, env `COINGLASS_API_KEY`). IMPORTANT: Coinglass exposes liquidation **intensity** (a model value), NOT USD notional — UI labels it "liq intensity", never $.
+- Backend: `_coinglass_liq_map` (60s cache), pure `_liq_compute(last_price, points, window_pct)` (nearest-within-window + signal), `liquidation_monitor()` task (round-robin top-20 by volume, 1 symbol/3s, 60s cache; backs off 60s on 401/403/429/"Upgrade"). Config `liqEnabled` (off), `liqRangePcts` (search-range %s from {0.1,0.3,0.6,0.9,1,3,6,9,12,15}, default [1.0], validated). Status exposes `liqEnabled/liqKey/liqMeta/liquidations`.
+- Frontend: Liquidation tab with ON/OFF, % multiselect chips, per-coin rows, LONG/SHORT badge, and clear banners for missing key / plan-upgrade / scanning.
+- **BLOCKER (external)**: the liquidation-map endpoint requires a Coinglass **Professional** plan. The user's current key authenticates but returns `code=401 Upgrade plan`, so no live levels load until the plan is upgraded. Code is verified via `tests/test_liquidation.py` (7 pure-logic tests pass; 16 with checkpoint).
+- Backlog: optionally feed the LONG/SHORT read into the bot pipeline (user hinted at this) once plan is upgraded; add a min-intensity filter.
+
+
 ## Backlog
 - P1: Per-token detail drawer with 15-timeframe breakdown + mini sparkline
 - P2: Hyperliquid size precision rounding (szDecimals) to avoid order rejections

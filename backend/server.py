@@ -51,6 +51,7 @@ ETHERSCAN_API_KEY = os.environ.get('ETHERSCAN_API_KEY', '')
 BLOCKCHAIN_API_KEY = os.environ.get('BLOCKCHAIN_API_KEY', '')
 COINMARKETCAP_API_KEY = os.environ.get('COINMARKETCAP_API_KEY', '')
 COINGECKO_API_KEY = os.environ.get('COINGECKO_API_KEY', '')
+COINGLASS_API_KEY = os.environ.get('COINGLASS_API_KEY', '')
 BINANCE_API_KEY = os.environ.get('BINANCE_API_KEY', '')
 BINANCE_API_SECRET = os.environ.get('BINANCE_API_SECRET', '')
 BINANCE_TRADE_BASE_URL = os.environ.get('BINANCE_TRADE_BASE_URL', 'https://api.binance.com')
@@ -177,6 +178,11 @@ BOT_DEFAULTS = {
     "checkpointHoldSec": 20,     # hold window seconds (10 / 20 / 30 / 60)
     "checkpointBuyPct": 70,      # avg Buy% over the window >= this -> send BUY (long) to straddle
     "checkpointSellPct": 70,     # avg Sell% over the window >= this -> send SELL (short) to straddle
+    # --- LIQUIDATION LEVELS (Coinglass): per-coin nearest liquidation cluster above & below price.
+    # Nearest side wins -> LONG if the upper level is closer, SHORT if the lower is closer. Display
+    # only (Alert History panel). liqRangePcts = the distances to search within (as a % of price).
+    "liqEnabled": False,
+    "liqRangePcts": [1.0],
     "binStradReconcile": True, # poll Binance for live order/position state (fast monitor)
     "binStradMonitorMs": 500,  # Binance live state-check cadence in ms (200 - 5000)
     # --- AUTO TP/SL: attach a reduce-only TP/SL to EVERY open Binance position (known or unknown,
@@ -231,6 +237,8 @@ BOT = {
     "straddles": {},        # symbol -> pending straddle (armed long/short stop levels)
     "binStraddles": {},     # symbol -> pending Binance native straddle (real stop-entry orders)
     "checkpoints": {},      # symbol -> CHECKPOINT hold (samples Buy/Sell% before arming straddle)
+    "liq": {},              # symbol -> liquidation levels {current, above, below, signal, ts}
+    "liqMeta": {"error": None, "ts": 0.0, "symbols": 0},
     "binWs": {"connected": False, "lastEventTs": 0.0, "reconnects": 0, "listenKey": None},
     "autoTpSl": {},         # position key -> auto TP/SL record (attached / external)
     "autoTrail": {},        # position key -> All-Positions Smart Trailing TP state (external)
@@ -2446,6 +2454,112 @@ async def auto_trail_scan(http):
             BOT["autoTrail"].pop(key, None)
 
 
+_CG_CACHE = {}  # (symbol, range) -> (ts, last_price, points)
+_CG_TTL = 60.0
+LIQ_PCT_OPTIONS = [0.1, 0.3, 0.6, 0.9, 1.0, 3.0, 6.0, 9.0, 12.0, 15.0]
+
+
+async def _coinglass_liq_map(http, symbol, rng="1d"):
+    """Fetch the Coinglass liquidation MAP for a symbol -> (last_price, [[price, intensity,...], ...]).
+    Cached ~60s (shared Coinglass quota). NOTE: 'intensity' is a model value, NOT a USD amount."""
+    key = (symbol, rng)
+    hit = _CG_CACHE.get(key)
+    now = time.time()
+    if hit and (now - hit[0]) < _CG_TTL:
+        return hit[1], hit[2]
+    r = await http.get("https://open-api-v4.coinglass.com/api/futures/liquidation/map",
+                       headers={"accept": "application/json", "CG-API-KEY": COINGLASS_API_KEY},
+                       params={"symbol": symbol, "exchange": "Binance", "range": rng}, timeout=15)
+    body = r.json()
+    if str(body.get("code")) != "0":
+        raise RuntimeError(f"coinglass {r.status_code} code={body.get('code')}: {str(body.get('msg'))[:80]}")
+    data = body.get("data") or {}
+    last_price = float(data.get("last_price") or 0)
+    points = [p for bucket in (data.get("data") or {}).values() for p in bucket if isinstance(p, list) and len(p) >= 2]
+    _CG_CACHE[key] = (now, last_price, points)
+    return last_price, points
+
+
+def _liq_compute(last_price, points, window_pct):
+    """Pure: nearest liquidation cluster ABOVE and BELOW price within window_pct, and the signal
+    (nearest side wins -> long if upper closer, short if lower closer). Returns a dict or None."""
+    if last_price <= 0 or not points:
+        return None
+    lo_bound = last_price * (1 - window_pct / 100.0)
+    hi_bound = last_price * (1 + window_pct / 100.0)
+    above = below = None
+    for p in points:
+        try:
+            price = float(p[0]); inten = float(p[1])
+        except Exception:  # noqa: BLE001
+            continue
+        lev = int(p[2]) if len(p) > 2 and p[2] is not None else None
+        if last_price < price <= hi_bound:
+            if above is None or price < above["price"]:
+                above = {"price": price, "intensity": inten, "lev": lev,
+                         "distPct": (price - last_price) / last_price * 100.0}
+        elif lo_bound <= price < last_price:
+            if below is None or price > below["price"]:
+                below = {"price": price, "intensity": inten, "lev": lev,
+                         "distPct": (last_price - price) / last_price * 100.0}
+    signal = None
+    if above and below:
+        signal = "long" if above["distPct"] <= below["distPct"] else "short"
+    elif above:
+        signal = "long"
+    elif below:
+        signal = "short"
+    return {"current": last_price, "above": above, "below": below, "signal": signal}
+
+
+async def liquidation_monitor():
+    """Round-robin poll the top-volume symbols for Coinglass liquidation levels (rate-limit safe:
+    one symbol every ~3s, 60s cache). Display only -> BOT['liq']. Gated by liqEnabled + key."""
+    idx = 0
+    while True:
+        cfg = BOT["config"]
+        try:
+            if not (cfg.get("liqEnabled") and COINGLASS_API_KEY):
+                if BOT["liq"]:
+                    BOT["liq"].clear()
+                await asyncio.sleep(3.0)
+                continue
+            pcts = [float(x) for x in (cfg.get("liqRangePcts") or [1.0])]
+            window = max(pcts) if pcts else 1.0
+            ranked = sorted((STATE["latest"].items()),
+                            key=lambda kv: (kv[1] or {}).get("quoteVol", 0), reverse=True)
+            syms = [s for s, _ in ranked[:20]]
+            BOT["liqMeta"]["symbols"] = len(syms)
+            if not syms:
+                await asyncio.sleep(3.0)
+                continue
+            sym = syms[idx % len(syms)]
+            idx += 1
+            try:
+                last_price, points = await _coinglass_liq_map(app.state.http, sym)
+                res = _liq_compute(last_price, points, window)
+                if res:
+                    res["ts"] = time.time()
+                    BOT["liq"][sym] = res
+                BOT["liqMeta"]["error"] = None
+            except Exception as e:  # noqa: BLE001
+                msg = str(e)[:140]
+                BOT["liqMeta"]["error"] = msg
+                BOT["liqMeta"]["ts"] = time.time()
+                logger.warning("coinglass %s: %s", sym, e)
+                if "401" in msg or "403" in msg or "Upgrade" in msg or "429" in msg:
+                    await asyncio.sleep(60.0)  # plan/auth/rate error -> back off, stop hammering
+                    continue
+            # drop stale symbols no longer in the top set
+            for s in list(BOT["liq"].keys()):
+                if s not in syms:
+                    BOT["liq"].pop(s, None)
+            await asyncio.sleep(3.0)
+        except Exception as e:  # noqa: BLE001
+            logger.error("liquidation monitor: %s", e)
+            await asyncio.sleep(5.0)
+
+
 async def auto_tpsl_monitor():
     """Scan every open Binance position ~2s. Smart Trailing TP (All Positions) takes priority when
     ON (manages every position); otherwise the fixed Auto TP/SL attaches protection. Live Binance
@@ -3148,6 +3262,8 @@ class BotConfigUpdate(BaseModel):
     checkpointHoldSec: Optional[int] = None
     checkpointBuyPct: Optional[float] = None
     checkpointSellPct: Optional[float] = None
+    liqEnabled: Optional[bool] = None
+    liqRangePcts: Optional[list] = None
     binStradReconcile: Optional[bool] = None
     binStradMonitorMs: Optional[int] = None
     autoTpSlEnabled: Optional[bool] = None
@@ -3242,6 +3358,16 @@ def _bot_status():
              "samples": len(cp["samples"])}
             for sym, cp in BOT["checkpoints"].items()
         ],
+        "liqEnabled": BOT["config"].get("liqEnabled", False),
+        "liqKey": bool(COINGLASS_API_KEY),
+        "liqMeta": BOT["liqMeta"],
+        "liquidations": sorted(
+            [{"symbol": sym, "base": sym[: -len(QUOTE)] if sym.endswith(QUOTE) else sym,
+              "current": r["current"], "above": r["above"], "below": r["below"],
+              "signal": r["signal"], "ageSec": round(time.time() - r["ts"])}
+             for sym, r in BOT["liq"].items() if r.get("signal")],
+            key=lambda x: min([lv["distPct"] for lv in (x["above"], x["below"]) if lv] or [999]),
+        ),
         "binWs": {
             "connected": BOT["binWs"].get("connected", False),
             "lastEventTs": BOT["binWs"].get("lastEventTs", 0.0),
@@ -3324,6 +3450,10 @@ async def bot_config(update: BotConfigUpdate):
         data["checkpointBuyPct"] = max(50.0, min(99.0, float(data["checkpointBuyPct"])))
     if "checkpointSellPct" in data:
         data["checkpointSellPct"] = max(50.0, min(99.0, float(data["checkpointSellPct"])))
+    if "liqRangePcts" in data:
+        allowed = {0.1, 0.3, 0.6, 0.9, 1.0, 3.0, 6.0, 9.0, 12.0, 15.0}
+        vals = sorted({float(x) for x in (data["liqRangePcts"] or []) if float(x) in allowed})
+        data["liqRangePcts"] = vals or [1.0]
     if "obStraddleMaxSymbols" in data:
         data["obStraddleMaxSymbols"] = max(1, min(50, int(float(data["obStraddleMaxSymbols"]))))
     if "straddleEntryPct" in data:
@@ -3727,6 +3857,7 @@ async def startup():
     app.state.bin_monitor = asyncio.create_task(bin_fast_monitor())
     app.state.bin_ws = asyncio.create_task(bin_ws_monitor())
     app.state.auto_tpsl = asyncio.create_task(auto_tpsl_monitor())
+    app.state.liq_mon = asyncio.create_task(liquidation_monitor())
     logger.info("scanner started, source=%s quote=%s", BINANCE_BASE, QUOTE)
 
 

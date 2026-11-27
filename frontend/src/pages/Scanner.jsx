@@ -99,7 +99,8 @@ export default function Scanner() {
     catch { return new Set(); }
   });
   const [onlyStarred, setOnlyStarred] = useState(false);
-  const [historyView, setHistoryView] = useState("log"); // "log" | "token"
+  const [historyView, setHistoryView] = useState("log"); // "log" | "token" | "liq"
+  const [liq, setLiq] = useState({ enabled: false, key: false, meta: {}, rows: [], pcts: [] });
 
   const sidRef = useRef(Math.random().toString(36).slice(2) + Date.now().toString(36));
   const rowMapRef = useRef(new Map());
@@ -433,6 +434,8 @@ export default function Scanner() {
         setBotRunning(data.config.enabled);
         setBotLive(!data.config.dryRun);
         setBotPositions(new Set((data.openPositions || []).map((p) => p.symbol)));
+        setLiq({ enabled: !!data.liqEnabled, key: !!data.liqKey, meta: data.liqMeta || {},
+                 rows: data.liquidations || [], pcts: (data.config && data.config.liqRangePcts) || [] });
       } catch {}
     };
     load();
@@ -1113,9 +1116,100 @@ export default function Scanner() {
               >
                 By token
               </button>
+              <button
+                data-testid="history-view-liq"
+                onClick={() => setHistoryView("liq")}
+                className={`flex-1 border-l border-zinc-200 py-1.5 transition-colors ${historyView === "liq" ? "bg-zinc-900 text-white" : "text-zinc-600 hover:bg-zinc-100"}`}
+              >
+                Liquidation
+              </button>
             </div>
             <div className="scan-scroll flex-1 overflow-y-auto">
-              {alertHistory.length === 0 ? (
+              {historyView === "liq" ? (
+                <div data-testid="liq-view" className="px-3 py-3 space-y-3">
+                  <div className="flex items-center justify-between">
+                    <div>
+                      <div className="mono text-[11px] font-semibold uppercase tracking-wider text-[#0E7490]">Liquidation levels</div>
+                      <div className="mono text-[9px] text-zinc-400">Coinglass · nearest cluster wins → LONG/SHORT</div>
+                    </div>
+                    <button
+                      data-testid="liq-toggle"
+                      onClick={async () => { try { await axios.post(`${API}/bot/config`, { liqEnabled: !liq.enabled }); setLiq((p) => ({ ...p, enabled: !p.enabled })); } catch {} }}
+                      className={`mono border px-2.5 py-1 text-[11px] font-semibold transition-colors ${liq.enabled ? "border-[#0E7490] bg-[#0E7490] text-white" : "border-zinc-300 text-zinc-500"}`}
+                    >
+                      {liq.enabled ? "ON" : "OFF"}
+                    </button>
+                  </div>
+                  <div>
+                    <div className="mono text-[9px] uppercase tracking-wider text-zinc-500 mb-1">Search range (% from price)</div>
+                    <div className="grid grid-cols-5 gap-1.5" data-testid="liq-pcts">
+                      {[0.1, 0.3, 0.6, 0.9, 1, 3, 6, 9, 12, 15].map((p) => {
+                        const on = (liq.pcts || []).map(Number).includes(p);
+                        return (
+                          <button key={p} data-testid={`liq-pct-${p}`}
+                            onClick={async () => {
+                              const cur = (liq.pcts || []).map(Number);
+                              const next = on ? cur.filter((x) => x !== p) : [...cur, p];
+                              const arr = next.length ? next : [1];
+                              setLiq((pr) => ({ ...pr, pcts: arr }));
+                              try { await axios.post(`${API}/bot/config`, { liqRangePcts: arr }); } catch {}
+                            }}
+                            className={`mono border py-1 text-[10px] font-bold transition-colors ${on ? "border-[#0E7490] bg-[#0E7490] text-white" : "border-zinc-300 text-zinc-600 hover:border-[#0E7490]"}`}>
+                            {p}%
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                  {!liq.key ? (
+                    <div data-testid="liq-nokey" className="mono text-[10px] leading-relaxed text-amber-600 border border-amber-300 bg-amber-50 p-2">
+                      No Coinglass API key set. Add one in Secrets to load liquidation levels (requires a Coinglass <b>Professional</b> plan).
+                    </div>
+                  ) : liq.meta && liq.meta.error ? (
+                    <div data-testid="liq-error" className="mono text-[10px] leading-relaxed text-[#FF3B30] border border-red-200 bg-red-50 p-2">
+                      Coinglass: {liq.meta.error}{/Upgrade|401|403/.test(liq.meta.error || "") ? " — the liquidation map needs a Coinglass Professional plan." : ""}
+                    </div>
+                  ) : !liq.enabled ? (
+                    <div className="mono text-[10px] text-zinc-400 p-2">Turn ON to start scanning the top-volume coins.</div>
+                  ) : liq.rows.length === 0 ? (
+                    <div className="mono text-[10px] text-zinc-400 p-2">Scanning top coins… levels appear as they load.</div>
+                  ) : (
+                    <div className="space-y-1.5" data-testid="liq-rows">
+                      {liq.rows.map((r) => {
+                        const fi = (n) => n == null ? "—" : n >= 1e6 ? (n / 1e6).toFixed(1) + "M" : n >= 1e3 ? (n / 1e3).toFixed(1) + "K" : Math.round(n);
+                        return (
+                          <div key={r.symbol} data-testid={`liq-row-${r.base}`} className="border border-zinc-200 p-2">
+                            <div className="flex items-center justify-between">
+                              <span className="font-heading text-[12px] font-bold text-zinc-900">{r.base}<span className="mono text-[9px] font-normal text-zinc-400">USDT</span></span>
+                              <span className={`mono px-1.5 py-0.5 text-[10px] font-bold ${r.signal === "long" ? "bg-[#00A004] text-white" : "bg-[#FF3B30] text-white"}`}>
+                                {r.signal === "long" ? "LONG ↑" : "SHORT ↓"}
+                              </span>
+                            </div>
+                            <div className="mono text-[9px] text-zinc-400 mt-0.5">price {r.current}</div>
+                            <div className="mt-1 grid grid-cols-2 gap-2">
+                              <div data-testid={`liq-above-${r.base}`}>
+                                <div className="mono text-[8px] uppercase tracking-wider text-[#FF3B30]">Upper level</div>
+                                {r.above ? (
+                                  <div className="mono text-[10px] text-zinc-800 leading-tight">{r.above.price} <span className="text-[#FF3B30] font-bold">+{r.above.distPct.toFixed(2)}%</span><br /><span className="text-[9px] text-zinc-500">liq {fi(r.above.intensity)}{r.above.lev ? ` · ${r.above.lev}x` : ""}</span></div>
+                                ) : <div className="mono text-[10px] text-zinc-300">none</div>}
+                              </div>
+                              <div data-testid={`liq-below-${r.base}`}>
+                                <div className="mono text-[8px] uppercase tracking-wider text-[#00A004]">Lower level</div>
+                                {r.below ? (
+                                  <div className="mono text-[10px] text-zinc-800 leading-tight">{r.below.price} <span className="text-[#00A004] font-bold">-{r.below.distPct.toFixed(2)}%</span><br /><span className="text-[9px] text-zinc-500">liq {fi(r.below.intensity)}{r.below.lev ? ` · ${r.below.lev}x` : ""}</span></div>
+                                ) : <div className="mono text-[10px] text-zinc-300">none</div>}
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                  <div className="mono text-[8px] leading-relaxed text-zinc-400">
+                    Coinglass reports liquidation <b>intensity</b> (a model value), not a USD amount. Nearest level sets the read: upper nearer → LONG, lower nearer → SHORT. Display only.
+                  </div>
+                </div>
+              ) : alertHistory.length === 0 ? (
                 <div data-testid="history-empty" className="flex h-40 items-center justify-center px-6 text-center mono text-[12px] text-zinc-400">
                   No alerts logged yet. Arm a threshold from the Alerts menu; every token that crosses it will appear here.
                 </div>
