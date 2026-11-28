@@ -30,6 +30,7 @@ from pathlib import Path
 from collections import deque
 from typing import Optional
 import hyperliquid_converter as hlconv
+import liq_exchanges as liqx
 import hybrid_power as hybrid
 from binance_fmt import floor_to_step as _floor_step, round_price as _round_tick
 import httpx
@@ -51,7 +52,6 @@ ETHERSCAN_API_KEY = os.environ.get('ETHERSCAN_API_KEY', '')
 BLOCKCHAIN_API_KEY = os.environ.get('BLOCKCHAIN_API_KEY', '')
 COINMARKETCAP_API_KEY = os.environ.get('COINMARKETCAP_API_KEY', '')
 COINGECKO_API_KEY = os.environ.get('COINGECKO_API_KEY', '')
-COINGLASS_API_KEY = os.environ.get('COINGLASS_API_KEY', '')
 BINANCE_API_KEY = os.environ.get('BINANCE_API_KEY', '')
 BINANCE_API_SECRET = os.environ.get('BINANCE_API_SECRET', '')
 BINANCE_TRADE_BASE_URL = os.environ.get('BINANCE_TRADE_BASE_URL', 'https://api.binance.com')
@@ -178,9 +178,11 @@ BOT_DEFAULTS = {
     "checkpointHoldSec": 20,     # hold window seconds (10 / 20 / 30 / 60)
     "checkpointBuyPct": 70,      # avg Buy% over the window >= this -> send BUY (long) to straddle
     "checkpointSellPct": 70,     # avg Sell% over the window >= this -> send SELL (short) to straddle
-    # --- LIQUIDATION LEVELS (Coinglass): per-coin nearest liquidation cluster above & below price.
-    # Nearest side wins -> LONG if the upper level is closer, SHORT if the lower is closer. Display
-    # only (Alert History panel). liqRangePcts = the distances to search within (as a % of price).
+    # --- LIQUIDATION LEVELS: biggest order-book walls aggregated across 7 free public exchanges
+    # (Binance, Bybit, Gate.io, Bitget, BingX, Coinbase, Crypto.com). Largest BUY wall below price
+    # and SELL wall above price, with USD size + % distance. Nearest side wins -> LONG if the upper
+    # level is closer, SHORT if the lower is closer. Display only (Alert History). No API key needed.
+    # liqRangePcts = the distances to search within (as a % of price).
     "liqEnabled": False,
     "liqRangePcts": [1.0],
     "binStradReconcile": True, # poll Binance for live order/position state (fast monitor)
@@ -238,7 +240,7 @@ BOT = {
     "binStraddles": {},     # symbol -> pending Binance native straddle (real stop-entry orders)
     "checkpoints": {},      # symbol -> CHECKPOINT hold (samples Buy/Sell% before arming straddle)
     "liq": {},              # symbol -> liquidation levels {current, above, below, signal, ts}
-    "liqMeta": {"error": None, "ts": 0.0, "symbols": 0},
+    "liqMeta": {"error": None, "ts": 0.0, "symbols": 0, "exchanges": 0},
     "binWs": {"connected": False, "lastEventTs": 0.0, "reconnects": 0, "listenKey": None},
     "autoTpSl": {},         # position key -> auto TP/SL record (attached / external)
     "autoTrail": {},        # position key -> All-Positions Smart Trailing TP state (external)
@@ -2454,54 +2456,36 @@ async def auto_trail_scan(http):
             BOT["autoTrail"].pop(key, None)
 
 
-_CG_CACHE = {}  # (symbol, range) -> (ts, last_price, points)
-_CG_TTL = 60.0
 LIQ_PCT_OPTIONS = [0.1, 0.3, 0.6, 0.9, 1.0, 3.0, 6.0, 9.0, 12.0, 15.0]
 
 
-async def _coinglass_liq_map(http, symbol, rng="1d"):
-    """Fetch the Coinglass liquidation MAP for a symbol -> (last_price, [[price, intensity,...], ...]).
-    Cached ~60s (shared Coinglass quota). NOTE: 'intensity' is a model value, NOT a USD amount."""
-    key = (symbol, rng)
-    hit = _CG_CACHE.get(key)
-    now = time.time()
-    if hit and (now - hit[0]) < _CG_TTL:
-        return hit[1], hit[2]
-    r = await http.get("https://open-api-v4.coinglass.com/api/futures/liquidation/map",
-                       headers={"accept": "application/json", "CG-API-KEY": COINGLASS_API_KEY},
-                       params={"symbol": symbol, "exchange": "Binance", "range": rng}, timeout=15)
-    body = r.json()
-    if str(body.get("code")) != "0":
-        raise RuntimeError(f"coinglass {r.status_code} code={body.get('code')}: {str(body.get('msg'))[:80]}")
-    data = body.get("data") or {}
-    last_price = float(data.get("last_price") or 0)
-    points = [p for bucket in (data.get("data") or {}).values() for p in bucket if isinstance(p, list) and len(p) >= 2]
-    _CG_CACHE[key] = (now, last_price, points)
-    return last_price, points
+def _fmt_px(p):
+    """Human price string with sensible precision for any magnitude."""
+    if p is None:
+        return None
+    if p >= 1000:
+        return f"{p:,.1f}"
+    if p >= 1:
+        return f"{p:.4f}".rstrip("0").rstrip(".")
+    return f"{p:.8f}".rstrip("0").rstrip(".")
 
 
-def _liq_compute(last_price, points, window_pct):
-    """Pure: nearest liquidation cluster ABOVE and BELOW price within window_pct, and the signal
-    (nearest side wins -> long if upper closer, short if lower closer). Returns a dict or None."""
-    if last_price <= 0 or not points:
+def _liq_compute(last_price, bid_levels, ask_levels, window_pct):
+    """Pure: largest BUY wall BELOW price and SELL wall ABOVE price within window_pct
+    (aggregated USD across exchanges). Signal = nearest side wins (upper closer -> long,
+    lower closer -> short). bid_levels/ask_levels = [(price, usd)]. Returns a dict or None."""
+    if last_price <= 0:
         return None
     lo_bound = last_price * (1 - window_pct / 100.0)
     hi_bound = last_price * (1 + window_pct / 100.0)
-    above = below = None
-    for p in points:
-        try:
-            price = float(p[0]); inten = float(p[1])
-        except Exception:  # noqa: BLE001
-            continue
-        lev = int(p[2]) if len(p) > 2 and p[2] is not None else None
-        if last_price < price <= hi_bound:
-            if above is None or price < above["price"]:
-                above = {"price": price, "intensity": inten, "lev": lev,
-                         "distPct": (price - last_price) / last_price * 100.0}
-        elif lo_bound <= price < last_price:
-            if below is None or price > below["price"]:
-                below = {"price": price, "intensity": inten, "lev": lev,
-                         "distPct": (last_price - price) / last_price * 100.0}
+    above_cands = [(p, u) for p, u in (ask_levels or []) if last_price < p <= hi_bound]
+    below_cands = [(p, u) for p, u in (bid_levels or []) if lo_bound <= p < last_price]
+    aw = max(above_cands, key=lambda x: x[1], default=None)
+    bw = max(below_cands, key=lambda x: x[1], default=None)
+    above = {"price": _fmt_px(aw[0]), "usd": aw[1],
+             "distPct": (aw[0] - last_price) / last_price * 100.0} if aw else None
+    below = {"price": _fmt_px(bw[0]), "usd": bw[1],
+             "distPct": (last_price - bw[0]) / last_price * 100.0} if bw else None
     signal = None
     if above and below:
         signal = "long" if above["distPct"] <= below["distPct"] else "short"
@@ -2509,17 +2493,18 @@ def _liq_compute(last_price, points, window_pct):
         signal = "long"
     elif below:
         signal = "short"
-    return {"current": last_price, "above": above, "below": below, "signal": signal}
+    return {"current": _fmt_px(last_price), "above": above, "below": below, "signal": signal}
 
 
 async def liquidation_monitor():
-    """Round-robin poll the top-volume symbols for Coinglass liquidation levels (rate-limit safe:
-    one symbol every ~3s, 60s cache). Display only -> BOT['liq']. Gated by liqEnabled + key."""
+    """Round-robin poll top-volume coins for aggregated order-book walls across 7 free public
+    exchanges (one coin every ~3s, 30s cache). Display only -> BOT['liq']. Gated by liqEnabled.
+    No API key needed."""
     idx = 0
     while True:
         cfg = BOT["config"]
         try:
-            if not (cfg.get("liqEnabled") and COINGLASS_API_KEY):
+            if not cfg.get("liqEnabled"):
                 if BOT["liq"]:
                     BOT["liq"].clear()
                 await asyncio.sleep(3.0)
@@ -2535,21 +2520,22 @@ async def liquidation_monitor():
                 continue
             sym = syms[idx % len(syms)]
             idx += 1
+            v = STATE["latest"].get(sym) or {}
+            base = v.get("base") or (sym[:-len(QUOTE)] if sym.endswith(QUOTE) else sym)
+            last_price = float(v.get("price") or 0)
             try:
-                last_price, points = await _coinglass_liq_map(app.state.http, sym)
-                res = _liq_compute(last_price, points, window)
+                bid_levels, ask_levels, sources = await liqx.fetch_levels(app.state.http, base, last_price)
+                res = _liq_compute(last_price, bid_levels, ask_levels, window)
                 if res:
+                    res["sources"] = sources
                     res["ts"] = time.time()
                     BOT["liq"][sym] = res
                 BOT["liqMeta"]["error"] = None
+                BOT["liqMeta"]["exchanges"] = sources
             except Exception as e:  # noqa: BLE001
-                msg = str(e)[:140]
-                BOT["liqMeta"]["error"] = msg
+                BOT["liqMeta"]["error"] = str(e)[:140]
                 BOT["liqMeta"]["ts"] = time.time()
-                logger.warning("coinglass %s: %s", sym, e)
-                if "401" in msg or "403" in msg or "Upgrade" in msg or "429" in msg:
-                    await asyncio.sleep(60.0)  # plan/auth/rate error -> back off, stop hammering
-                    continue
+                logger.warning("liquidation %s: %s", sym, e)
             # drop stale symbols no longer in the top set
             for s in list(BOT["liq"].keys()):
                 if s not in syms:
@@ -3359,12 +3345,12 @@ def _bot_status():
             for sym, cp in BOT["checkpoints"].items()
         ],
         "liqEnabled": BOT["config"].get("liqEnabled", False),
-        "liqKey": bool(COINGLASS_API_KEY),
         "liqMeta": BOT["liqMeta"],
         "liquidations": sorted(
             [{"symbol": sym, "base": sym[: -len(QUOTE)] if sym.endswith(QUOTE) else sym,
               "current": r["current"], "above": r["above"], "below": r["below"],
-              "signal": r["signal"], "ageSec": round(time.time() - r["ts"])}
+              "signal": r["signal"], "sources": r.get("sources", 0),
+              "ageSec": round(time.time() - r["ts"])}
              for sym, r in BOT["liq"].items() if r.get("signal")],
             key=lambda x: min([lv["distPct"] for lv in (x["above"], x["below"]) if lv] or [999]),
         ),

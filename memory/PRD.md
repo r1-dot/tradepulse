@@ -320,13 +320,14 @@ Scan all ~669 Binance USDT tokens across 15 timeframes (1s, 5s, 15s, 30s, 1m, 5m
 - Verified: slip OFF→0.0 / ON→0.0005; 55 order-path unit tests pass; toggle renders OFF by default.
 
 
-## Feature (2026-06) — Liquidation Levels (Coinglass) in the Alert History panel
-- New "Liquidation" tab in the Alert History panel. Per top-volume coin it shows the nearest liquidation cluster ABOVE and BELOW price (price + % distance + liquidation **intensity** + leverage tier) and a LONG/SHORT read: nearest side wins (upper closer → LONG, lower closer → SHORT). Display only (not wired to auto-trade yet).
-- Data: Coinglass `/api/futures/liquidation/map` (base `open-api-v4.coinglass.com`, header `CG-API-KEY`, env `COINGLASS_API_KEY`). IMPORTANT: Coinglass exposes liquidation **intensity** (a model value), NOT USD notional — UI labels it "liq intensity", never $.
-- Backend: `_coinglass_liq_map` (60s cache), pure `_liq_compute(last_price, points, window_pct)` (nearest-within-window + signal), `liquidation_monitor()` task (round-robin top-20 by volume, 1 symbol/3s, 60s cache; backs off 60s on 401/403/429/"Upgrade"). Config `liqEnabled` (off), `liqRangePcts` (search-range %s from {0.1,0.3,0.6,0.9,1,3,6,9,12,15}, default [1.0], validated). Status exposes `liqEnabled/liqKey/liqMeta/liquidations`.
-- Frontend: Liquidation tab with ON/OFF, % multiselect chips, per-coin rows, LONG/SHORT badge, and clear banners for missing key / plan-upgrade / scanning.
-- **BLOCKER (external)**: the liquidation-map endpoint requires a Coinglass **Professional** plan. The user's current key authenticates but returns `code=401 Upgrade plan`, so no live levels load until the plan is upgraded. Code is verified via `tests/test_liquidation.py` (7 pure-logic tests pass; 16 with checkpoint).
-- Backlog: optionally feed the LONG/SHORT read into the bot pipeline (user hinted at this) once plan is upgraded; add a min-intensity filter.
+## Feature (2026-06) — Liquidation Levels in the Alert History panel  [REWORKED 2026-11-28: Coinglass REMOVED]
+- New "Liquidation" tab in the Alert History panel. Per top-volume coin it shows the largest resting BUY wall BELOW price and SELL wall ABOVE price (price + real USD size + % distance + how many of 7 exchanges responded) and a LONG/SHORT read: nearest side wins (upper closer → LONG, lower closer → SHORT). Display only (not wired to auto-trade yet).
+- Data: **aggregated live order books from 7 free public exchange APIs — no key/account needed**: Binance (fapi), Bybit (v5 linear), Gate.io (spot), Bitget (v2 spot), BingX (spot depth), Coinbase (level-2 book), Crypto.com (get-book). All bids/asks are combined and bucketed by 0.05% price bins; USD = price×qty summed across exchanges. In preview, Binance (451) and Bybit (403) are geo-blocked so ~5/7 respond; on the user's VPS all 7 should respond.
+- Module: `backend/liq_exchanges.py` — `fetch_levels(http, base, last_price)` (30s cache per coin, `asyncio.gather` all 7, tolerant), `_parse_rows`, `_bucket`.
+- Backend (server.py): pure `_liq_compute(last_price, bid_levels, ask_levels, window_pct)` (largest-USD wall per side within window + nearest-wins signal), `_fmt_px`, `liquidation_monitor()` task (round-robin top-20 by volume, 1 coin/3s). Config `liqEnabled` (off), `liqRangePcts` (search-range %s from {0.1,0.3,0.6,0.9,1,3,6,9,12,15}, default [1.0], validated). Status exposes `liqEnabled/liqMeta{error,ts,symbols,exchanges}/liquidations[{price,usd,distPct,sources}]`. `COINGLASS_API_KEY` removed.
+- Frontend: Liquidation tab with ON/OFF, % multiselect chips, per-coin rows (upper sell wall / lower buy wall with USD + %), LONG/SHORT badge, "N/7 exch" count, scanning/error banners. No "no key" banner anymore.
+- Verified LIVE in preview (real USD walls populate, e.g. BTC upper $3.15M +0.06% / lower $3.27M -0.04%, 5/7 exch) and via `tests/test_liquidation.py` (9 pure-logic + exchange-parsing tests pass).
+- Backlog: optionally feed the LONG/SHORT read into the bot pipeline (user hinted at this); add a min-USD-size wall filter.
 
 
 ## Backlog
