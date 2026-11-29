@@ -1,69 +1,132 @@
-"""Liquidation levels — aggregated order-book walls across 7 free public exchanges.
-Pure logic only (no network): largest BUY wall below price + SELL wall above price within the
-search window; nearest side wins (upper->long, lower->short). USD size is real (price*qty)."""
+"""PREDICTED Liquidation Map — pure prediction math + history scoring (no network).
+Tests the leverage-tier distribution, funding/top-trader/taker tilts, %-level mapping, the
+nearest-wins LONG/SHORT signal, and the config clamp."""
 import asyncio
 
 import server
-import liq_exchanges as liqx
+import liq_predict as lp
 
 
-# ---- _liq_compute: picks the largest-USD wall per side, nearest decides the read ----
-
-def test_picks_largest_wall_each_side():
-    bids = [(99.0, 5_000), (95.0, 80_000), (90.0, 20_000)]  # 95 is the biggest buy wall
-    asks = [(101.0, 3_000), (110.0, 90_000), (130.0, 40_000)]  # 110 is the biggest sell wall
-    r = server._liq_compute(100.0, bids, asks, 50.0)
-    assert r["above"]["price"] == "110" and abs(r["above"]["distPct"] - 10.0) < 1e-9
-    assert r["below"]["price"] == "95" and abs(r["below"]["distPct"] - 5.0) < 1e-9
-    assert r["above"]["usd"] == 90_000 and r["below"]["usd"] == 80_000
+def _ex(**kw):
+    base = {"exchange": "x", "price": 100.0, "oi_usd": 1_000_000.0, "long_pct": 0.5,
+            "short_pct": 0.5, "funding": 0.0, "top_long_pct": None, "top_short_pct": None,
+            "taker_buy": None, "taker_sell": None}
+    base.update(kw)
+    return base
 
 
-def test_upper_nearer_is_long():
-    # biggest sell wall 0.3% up, biggest buy wall 1% down -> price pulled up -> LONG
-    r = server._liq_compute(100.0, [(99.0, 50_000)], [(100.3, 50_000)], 3.0)
-    assert r["signal"] == "long"
+# ---- base distribution is NOT equal ----
+
+def test_base_distribution_not_equal():
+    assert lp.BASE_DIST[25] > lp.BASE_DIST[5]
+    assert lp.BASE_DIST[100] < lp.BASE_DIST[10]
+    assert abs(sum(lp.BASE_DIST.values()) - 1.0) < 1e-9
 
 
-def test_lower_nearer_is_short():
-    r = server._liq_compute(100.0, [(99.7, 50_000)], [(101.0, 50_000)], 3.0)
-    assert r["signal"] == "short"
+# ---- leverage tier -> % level mapping (100%/lev) ----
+
+def test_tier_distance_mapping():
+    pcts = [0.3, 0.6, 1.0, 3.0, 6.0, 9.0, 12.0, 15.0]
+    assert lp._nearest_pct(1.0, pcts) == 1.0     # 100x -> 1%
+    assert lp._nearest_pct(4.0, pcts) == 3.0     # 25x -> ~3%
+    assert lp._nearest_pct(10.0, pcts) == 9.0    # 10x -> ~9%
+    assert lp._nearest_pct(20.0, pcts) is None   # 5x (20%) beyond range -> dropped
 
 
-def test_window_filters_out_far_walls():
-    r = server._liq_compute(100.0, [(99.0, 10_000)], [(101.0, 50_000)], 0.3)
-    assert r["above"] is None and r["below"] is None and r["signal"] is None
+def test_predict_splits_long_down_short_up():
+    # balanced book -> both sides present; LONGs liquidate DOWN, SHORTs liquidate UP
+    r = lp.predict([_ex()], [1.0, 3.0, 9.0])
+    assert r["sources"] == 1
+    assert r["down"] and r["up"]
+    assert all(x["price"] < 100 for x in r["down"])   # long liquidations below price
+    assert all(x["price"] > 100 for x in r["up"])     # short liquidations above price
 
 
-def test_one_sided_level():
-    r = server._liq_compute(100.0, [], [(100.5, 50_000)], 3.0)
-    assert r["signal"] == "long" and r["below"] is None
+def test_positive_funding_pushes_more_dollars_near_down():
+    pcts = [1.0, 3.0, 9.0]
+    calm = lp.predict([_ex(funding=0.0)], pcts)
+    hot = lp.predict([_ex(funding=0.0015)], pcts)  # longs over-leveraged
+    near_calm = next(x["usd"] for x in calm["down"] if x["pct"] == 1.0)
+    near_hot = next(x["usd"] for x in hot["down"] if x["pct"] == 1.0)
+    assert near_hot > near_calm
 
 
-def test_empty_or_no_price():
-    assert server._liq_compute(0, [(1, 2)], [(3, 4)], 1.0) is None
-    r = server._liq_compute(100.0, [], [], 1.0)
-    assert r["above"] is None and r["below"] is None and r["signal"] is None
+def test_top_trader_ratio_shifts_oi():
+    # account 50/50 but top traders 80% long -> more LONG OI -> bigger DOWN liquidations
+    bal = lp.predict([_ex()], [1.0, 9.0])
+    tt = lp.predict([_ex(top_long_pct=0.8, top_short_pct=0.2)], [1.0, 9.0])
+    down_bal = sum(x["usd"] for x in bal["down"])
+    down_tt = sum(x["usd"] for x in tt["down"])
+    assert down_tt > down_bal
 
 
-# ---- exchange parsing + bucketing (combines data across exchanges) ----
-
-def test_parse_rows_handles_strings_and_dicts():
-    rows = [["100.5", "2"], {"p": "99", "s": "3"}, ["bad"], [0, 5]]
-    out = liqx._parse_rows(rows)
-    assert (100.5, 2.0) in out and (99.0, 3.0) in out and len(out) == 2
-
-
-def test_bucket_merges_near_prices_and_sums_usd():
-    # three exchanges quoting ~same price -> one bucket, USD summed
-    levels = [(100.00, 10), (100.02, 5), (100.01, 5)]  # within 0.05% of 100
-    out = liqx._bucket(levels, 100.0)
-    assert len(out) == 1
-    price, usd = out[0]
-    assert abs(usd - (100.00 * 10 + 100.02 * 5 + 100.01 * 5)) < 1e-6
-    assert 99.9 < price < 100.1
+def test_combines_across_exchanges():
+    one = lp.predict([_ex()], [1.0, 9.0])
+    two = lp.predict([_ex(), _ex(exchange="y")], [1.0, 9.0])
+    assert two["sources"] == 2
+    assert sum(x["usd"] for x in two["down"]) > sum(x["usd"] for x in one["down"]) * 1.9
 
 
-# ---- config toggle + % clamp ----
+def test_no_usable_data_returns_none():
+    assert lp.predict([], [1.0]) is None
+    assert lp.predict([_ex(oi_usd=0)], [1.0]) is None
+
+
+# ---- nearest-wins signal (+ tie -> bigger $) ----
+
+def test_signal_upper_nearer_long():
+    up = [{"pct": 1.0, "usd": 10}]
+    down = [{"pct": 3.0, "usd": 10}]
+    assert server._liq_signal(up, down) == "long"
+
+
+def test_signal_lower_nearer_short():
+    up = [{"pct": 3.0, "usd": 10}]
+    down = [{"pct": 1.0, "usd": 10}]
+    assert server._liq_signal(up, down) == "short"
+
+
+def test_signal_tie_bigger_dollar_wins():
+    up = [{"pct": 1.0, "usd": 5}]
+    down = [{"pct": 1.0, "usd": 9}]
+    assert server._liq_signal(up, down) == "short"
+    up2 = [{"pct": 1.0, "usd": 20}]
+    down2 = [{"pct": 1.0, "usd": 9}]
+    assert server._liq_signal(up2, down2) == "long"
+
+
+# ---- history scoring + boost (uses a fake async mongo cursor) ----
+
+def test_history_score_time_decay_and_magnet(monkeypatch):
+    now = __import__("time").time()
+    events = [
+        {"usd": 200_000, "ts": now - 5 * 86400},    # recent big (w=1.0)
+        {"usd": 200_000, "ts": now - 60 * 86400},   # 90d big (w=0.6)
+        {"usd": 200_000, "ts": now - 200 * 86400},  # 1y big (w=0.3)
+        {"usd": 10_000, "ts": now - 1 * 86400},     # too small -> ignored
+    ]
+
+    class _Cur:
+        def limit(self, n):
+            return self
+
+        def __aiter__(self):
+            async def gen():
+                for e in events:
+                    yield e
+            return gen()
+
+    class _Coll:
+        def find(self, q):
+            return _Cur()
+
+    monkeypatch.setattr(server, "db", type("D", (), {"liquidations": _Coll()})())
+    server._HIST_CACHE.clear()
+    r = asyncio.run(server._history_score("BTC", 90000.0))
+    assert r["hits"] == 3 and r["magnet"] is True
+    # weighted big = 1.0 + 0.6 + 0.3 = 1.9 -> score = round(1.9*30)=57
+    assert r["score"] == 57
+
 
 def test_config_toggle_and_pct_clamp(monkeypatch):
     async def _noop():

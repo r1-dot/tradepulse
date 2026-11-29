@@ -30,7 +30,7 @@ from pathlib import Path
 from collections import deque
 from typing import Optional
 import hyperliquid_converter as hlconv
-import liq_exchanges as liqx
+import liq_predict as liqp
 import hybrid_power as hybrid
 from binance_fmt import floor_to_step as _floor_step, round_price as _round_tick
 import httpx
@@ -178,13 +178,14 @@ BOT_DEFAULTS = {
     "checkpointHoldSec": 20,     # hold window seconds (10 / 20 / 30 / 60)
     "checkpointBuyPct": 70,      # avg Buy% over the window >= this -> send BUY (long) to straddle
     "checkpointSellPct": 70,     # avg Sell% over the window >= this -> send SELL (short) to straddle
-    # --- LIQUIDATION LEVELS: biggest order-book walls aggregated across 7 free public exchanges
-    # (Binance, Bybit, Gate.io, Bitget, BingX, Coinbase, Crypto.com). Largest BUY wall below price
-    # and SELL wall above price, with USD size + % distance. Nearest side wins -> LONG if the upper
-    # level is closer, SHORT if the lower is closer. Display only (Alert History). No API key needed.
-    # liqRangePcts = the distances to search within (as a % of price).
+    # --- PREDICTED LIQUIDATION MAP: estimates where leveraged positions WILL be liquidated BEFORE
+    # it happens, from FREE futures data (Open Interest, Long/Short ratio, funding, top-trader, taker)
+    # of 5 exchanges (Binance, Bybit, Gate.io, Bitget, BingX). OI is distributed across leverage tiers
+    # (5/10/25/50/75/100x) with a realistic non-equal base mix, tilted by funding/top-trader/taker, and
+    # boosted by the History Diary (past liquidations). NOT order-book walls, NOT realised liquidations.
+    # Display only (Alert History). liqRangePcts = the % price levels to evaluate. No API key needed.
     "liqEnabled": False,
-    "liqRangePcts": [1.0],
+    "liqRangePcts": [0.3, 0.6, 1.0, 3.0, 6.0, 9.0],
     "binStradReconcile": True, # poll Binance for live order/position state (fast monitor)
     "binStradMonitorMs": 500,  # Binance live state-check cadence in ms (200 - 5000)
     # --- AUTO TP/SL: attach a reduce-only TP/SL to EVERY open Binance position (known or unknown,
@@ -239,8 +240,9 @@ BOT = {
     "straddles": {},        # symbol -> pending straddle (armed long/short stop levels)
     "binStraddles": {},     # symbol -> pending Binance native straddle (real stop-entry orders)
     "checkpoints": {},      # symbol -> CHECKPOINT hold (samples Buy/Sell% before arming straddle)
-    "liq": {},              # symbol -> liquidation levels {current, above, below, signal, ts}
+    "liq": {},              # symbol -> predicted liquidation map {price, up, down, signal, ts}
     "liqMeta": {"error": None, "ts": 0.0, "symbols": 0, "exchanges": 0},
+    "liqHist": {"connected": False, "count": 0, "lastTs": 0.0, "total": 0},
     "binWs": {"connected": False, "lastEventTs": 0.0, "reconnects": 0, "listenKey": None},
     "autoTpSl": {},         # position key -> auto TP/SL record (attached / external)
     "autoTrail": {},        # position key -> All-Positions Smart Trailing TP state (external)
@@ -2470,36 +2472,142 @@ def _fmt_px(p):
     return f"{p:.8f}".rstrip("0").rstrip(".")
 
 
-def _liq_compute(last_price, bid_levels, ask_levels, window_pct):
-    """Pure: largest BUY wall BELOW price and SELL wall ABOVE price within window_pct
-    (aggregated USD across exchanges). Signal = nearest side wins (upper closer -> long,
-    lower closer -> short). bid_levels/ask_levels = [(price, usd)]. Returns a dict or None."""
-    if last_price <= 0:
-        return None
-    lo_bound = last_price * (1 - window_pct / 100.0)
-    hi_bound = last_price * (1 + window_pct / 100.0)
-    above_cands = [(p, u) for p, u in (ask_levels or []) if last_price < p <= hi_bound]
-    below_cands = [(p, u) for p, u in (bid_levels or []) if lo_bound <= p < last_price]
-    aw = max(above_cands, key=lambda x: x[1], default=None)
-    bw = max(below_cands, key=lambda x: x[1], default=None)
-    above = {"price": _fmt_px(aw[0]), "usd": aw[1],
-             "distPct": (aw[0] - last_price) / last_price * 100.0} if aw else None
-    below = {"price": _fmt_px(bw[0]), "usd": bw[1],
-             "distPct": (last_price - bw[0]) / last_price * 100.0} if bw else None
-    signal = None
-    if above and below:
-        signal = "long" if above["distPct"] <= below["distPct"] else "short"
-    elif above:
-        signal = "long"
-    elif below:
-        signal = "short"
-    return {"current": _fmt_px(last_price), "above": above, "below": below, "signal": signal}
+# ---------------- HISTORY DIARY: learn from past liquidations (grows forever) ----------------
+
+_HIST_CACHE = {}  # (coin, price_bin) -> (ts, dict)
+_HIST_TTL = 60.0
+HIST_BIG_USD = 50_000.0   # a single liquidation >= this counts as a "big" hit
+HIST_ZONE_PCT = 0.5       # +/-0.5% zone tolerance for magnet detection
+
+
+def _decay_weight(age_days):
+    if age_days <= 30:
+        return 1.0
+    if age_days <= 90:
+        return 0.6
+    if age_days <= 365:
+        return 0.3
+    return 0.1
+
+
+async def _history_score(coin, price):
+    """History Score 0-100 for a predicted level: how often & how big past liquidations hit this
+    price zone (+/-0.5%), time-decayed (recent worth more). Returns score/hits/total/magnet. Cached."""
+    if price <= 0:
+        return {"score": 0, "hits": 0, "total": 0.0, "magnet": False}
+    pbin = round(price / (price * HIST_ZONE_PCT / 100.0))
+    key = (coin, pbin)
+    hit = _HIST_CACHE.get(key)
+    now = time.time()
+    if hit and (now - hit[0]) < _HIST_TTL:
+        return hit[1]
+    lo, hi = price * (1 - HIST_ZONE_PCT / 100.0), price * (1 + HIST_ZONE_PCT / 100.0)
+    weighted = 0.0
+    total = 0.0
+    big_hits = 0
+    try:
+        cur = db.liquidations.find({"coin": coin, "price": {"$gte": lo, "$lte": hi}}).limit(5000)
+        async for d in cur:
+            usd = d.get("usd", 0) or 0
+            total += usd
+            if usd >= HIST_BIG_USD:
+                big_hits += 1
+                weighted += _decay_weight((now - d.get("ts", now)) / 86400.0)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("history score %s: %s", coin, e)
+    score = min(100, int(round(weighted * 30)))
+    out = {"score": score, "hits": big_hits, "total": total, "magnet": big_hits >= 3}
+    _HIST_CACHE[key] = (now, out)
+    return out
+
+
+async def liq_history_ws():
+    """Record EVERY Binance futures liquidation in real-time into MongoDB (the History Diary).
+    Binance's !forceOrder@arr all-market stream = realised liquidations AS THEY HAPPEN; used ONLY to
+    build history (never for live prediction). Reconnects forever with backoff so it never freezes.
+    NOTE: free APIs can't backfill old liquidations, so the diary grows from first run onward."""
+    try:
+        import websockets  # noqa: PLC0415
+    except Exception as e:  # noqa: BLE001
+        logger.error("liq history ws: websockets unavailable (%s)", e)
+        return
+    try:
+        BOT["liqHist"]["total"] = await db.liquidations.count_documents({})
+    except Exception:  # noqa: BLE001
+        pass
+    url = f"{BIN_FSTREAM_WS}/!forceOrder@arr"
+    idx = 0
+    while True:
+        try:
+            async with websockets.connect(url, ping_interval=20, ping_timeout=20, close_timeout=5, max_size=2 ** 20) as ws:
+                BOT["liqHist"]["connected"] = True
+                idx = 0
+                logger.info("liq history ws connected (!forceOrder@arr)")
+                async for raw in ws:
+                    try:
+                        o = (json.loads(raw) or {}).get("o") or {}
+                        sym = o.get("s")
+                        if not sym or not sym.endswith(QUOTE):
+                            continue
+                        price = float(o.get("ap") or o.get("p") or 0)
+                        qty = float(o.get("q") or 0)
+                        if price <= 0 or qty <= 0:
+                            continue
+                        # forceOrder side SELL = a LONG was liquidated; BUY = a SHORT was liquidated
+                        side = "long" if o.get("S") == "SELL" else "short"
+                        doc = {"coin": sym[:-len(QUOTE)], "symbol": sym, "ts": time.time(),
+                               "date": datetime.now(timezone.utc).isoformat(),
+                               "price": price, "side": side, "usd": price * qty, "exchange": "binance"}
+                        await db.liquidations.insert_one(doc)
+                        BOT["liqHist"]["count"] += 1
+                        BOT["liqHist"]["total"] += 1
+                        BOT["liqHist"]["lastTs"] = time.time()
+                    except Exception:  # noqa: BLE001
+                        continue
+        except Exception as e:  # noqa: BLE001
+            logger.warning("liq history ws: %s", str(e)[:120])
+        finally:
+            BOT["liqHist"]["connected"] = False
+        wait = _BIN_WS_BACKOFF[min(idx, len(_BIN_WS_BACKOFF) - 1)]
+        idx += 1
+        await asyncio.sleep(wait + random.random() * 0.4)
+
+
+def _liq_signal(up, down):
+    """Nearest predicted liquidation wins: upper nearer -> LONG, lower nearer -> SHORT.
+    Tie on distance -> the bigger $ side wins. up/down = sorted [{pct, usd, ...}]."""
+    nu = up[0] if up else None
+    nd = down[0] if down else None
+    if nu and nd:
+        if nu["pct"] < nd["pct"]:
+            return "long"
+        if nd["pct"] < nu["pct"]:
+            return "short"
+        return "long" if nu["usd"] >= nd["usd"] else "short"
+    if nu:
+        return "long"
+    if nd:
+        return "short"
+    return None
+
+
+async def _apply_history(coin, levels):
+    """Attach History Score + magnet to each level and apply the history boost to its $."""
+    out = []
+    for lv in levels:
+        h = await _history_score(coin, lv["price"])
+        boosted = lv["usd"] * (1 + h["score"] / 200.0)
+        out.append({"pct": lv["pct"], "price": _fmt_px(lv["price"]), "usd": boosted,
+                    "histScore": h["score"], "hits": h["hits"], "histTotal": h["total"],
+                    "magnet": h["magnet"]})
+    return out
 
 
 async def liquidation_monitor():
-    """Round-robin poll top-volume coins for aggregated order-book walls across 7 free public
-    exchanges (one coin every ~3s, 30s cache). Display only -> BOT['liq']. Gated by liqEnabled.
-    No API key needed."""
+    """Round-robin build the PREDICTED liquidation map for top-volume coins from free futures data of
+    5 exchanges (one coin every ~3s, each coin refreshed ~every 60s). Live prediction (OI + funding +
+    top-trader + taker) is then boosted by the History Diary. Display only -> BOT['liq']. Gated by
+    liqEnabled. No API key needed."""
     idx = 0
     while True:
         cfg = BOT["config"]
@@ -2510,7 +2618,6 @@ async def liquidation_monitor():
                 await asyncio.sleep(3.0)
                 continue
             pcts = [float(x) for x in (cfg.get("liqRangePcts") or [1.0])]
-            window = max(pcts) if pcts else 1.0
             ranked = sorted((STATE["latest"].items()),
                             key=lambda kv: (kv[1] or {}).get("quoteVol", 0), reverse=True)
             syms = [s for s, _ in ranked[:20]]
@@ -2522,21 +2629,21 @@ async def liquidation_monitor():
             idx += 1
             v = STATE["latest"].get(sym) or {}
             base = v.get("base") or (sym[:-len(QUOTE)] if sym.endswith(QUOTE) else sym)
-            last_price = float(v.get("price") or 0)
             try:
-                bid_levels, ask_levels, sources = await liqx.fetch_levels(app.state.http, base, last_price)
-                res = _liq_compute(last_price, bid_levels, ask_levels, window)
+                exchanges = await liqp.fetch_all(app.state.http, base)
+                res = liqp.predict(exchanges, pcts)
                 if res:
-                    res["sources"] = sources
-                    res["ts"] = time.time()
-                    BOT["liq"][sym] = res
+                    up = await _apply_history(base, res["up"])
+                    down = await _apply_history(base, res["down"])
+                    BOT["liq"][sym] = {"price": _fmt_px(res["price"]), "up": up, "down": down,
+                                       "signal": _liq_signal(up, down), "sources": res["sources"],
+                                       "ts": time.time()}
                 BOT["liqMeta"]["error"] = None
-                BOT["liqMeta"]["exchanges"] = sources
+                BOT["liqMeta"]["exchanges"] = res["sources"] if res else 0
             except Exception as e:  # noqa: BLE001
                 BOT["liqMeta"]["error"] = str(e)[:140]
                 BOT["liqMeta"]["ts"] = time.time()
                 logger.warning("liquidation %s: %s", sym, e)
-            # drop stale symbols no longer in the top set
             for s in list(BOT["liq"].keys()):
                 if s not in syms:
                     BOT["liq"].pop(s, None)
@@ -3346,13 +3453,14 @@ def _bot_status():
         ],
         "liqEnabled": BOT["config"].get("liqEnabled", False),
         "liqMeta": BOT["liqMeta"],
+        "liqHist": BOT["liqHist"],
         "liquidations": sorted(
             [{"symbol": sym, "base": sym[: -len(QUOTE)] if sym.endswith(QUOTE) else sym,
-              "current": r["current"], "above": r["above"], "below": r["below"],
+              "price": r["price"], "up": r["up"], "down": r["down"],
               "signal": r["signal"], "sources": r.get("sources", 0),
               "ageSec": round(time.time() - r["ts"])}
              for sym, r in BOT["liq"].items() if r.get("signal")],
-            key=lambda x: min([lv["distPct"] for lv in (x["above"], x["below"]) if lv] or [999]),
+            key=lambda x: min(([lv["pct"] for lv in x["up"]] + [lv["pct"] for lv in x["down"]]) or [999]),
         ),
         "binWs": {
             "connected": BOT["binWs"].get("connected", False),
@@ -3844,6 +3952,12 @@ async def startup():
     app.state.bin_ws = asyncio.create_task(bin_ws_monitor())
     app.state.auto_tpsl = asyncio.create_task(auto_tpsl_monitor())
     app.state.liq_mon = asyncio.create_task(liquidation_monitor())
+    try:
+        await db.liquidations.create_index([("coin", 1), ("price", 1)])
+        await db.liquidations.create_index([("ts", 1)])
+    except Exception as e:  # noqa: BLE001
+        logger.warning("liquidations index: %s", e)
+    app.state.liq_hist = asyncio.create_task(liq_history_ws())
     logger.info("scanner started, source=%s quote=%s", BINANCE_BASE, QUOTE)
 
 

@@ -434,7 +434,8 @@ export default function Scanner() {
         setBotRunning(data.config.enabled);
         setBotLive(!data.config.dryRun);
         setBotPositions(new Set((data.openPositions || []).map((p) => p.symbol)));
-        setLiq({ enabled: !!data.liqEnabled, meta: data.liqMeta || {},
+        setLiq({ enabled: !!data.liqEnabled, meta: { ...(data.liqMeta || {}), histConnected: !!(data.liqHist && data.liqHist.connected) },
+                 histTotal: (data.liqHist && data.liqHist.total) || 0,
                  rows: data.liquidations || [], pcts: (data.config && data.config.liqRangePcts) || [] });
       } catch {}
     };
@@ -1129,8 +1130,8 @@ export default function Scanner() {
                 <div data-testid="liq-view" className="px-3 py-3 space-y-3">
                   <div className="flex items-center justify-between">
                     <div>
-                      <div className="mono text-[11px] font-semibold uppercase tracking-wider text-[#0E7490]">Liquidation levels</div>
-                      <div className="mono text-[9px] text-zinc-400">7 exchanges · biggest wall wins → LONG/SHORT</div>
+                      <div className="mono text-[11px] font-semibold uppercase tracking-wider text-[#0E7490]">Predicted Liq Map</div>
+                      <div className="mono text-[9px] text-zinc-400">5 exch · OI + funding + ratio · nearest wins → LONG/SHORT</div>
                     </div>
                     <button
                       data-testid="liq-toggle"
@@ -1140,8 +1141,12 @@ export default function Scanner() {
                       {liq.enabled ? "ON" : "OFF"}
                     </button>
                   </div>
+                  <div className="flex items-center justify-between">
+                    <span className="mono text-[9px] uppercase tracking-wider text-[#0E7490] font-bold">● PREDICTED LIQ · before it happens</span>
+                    <span data-testid="liq-hist-status" className="mono text-[8px] text-zinc-400">History Diary: {(liq.meta && liq.meta.histConnected) ? "live" : "reconnecting"} · {liq.histTotal != null ? liq.histTotal.toLocaleString() : 0} events</span>
+                  </div>
                   <div>
-                    <div className="mono text-[9px] uppercase tracking-wider text-zinc-500 mb-1">Search range (% from price)</div>
+                    <div className="mono text-[9px] uppercase tracking-wider text-zinc-500 mb-1">Price levels (% from price)</div>
                     <div className="grid grid-cols-5 gap-1.5" data-testid="liq-pcts">
                       {[0.1, 0.3, 0.6, 0.9, 1, 3, 6, 9, 12, 15].map((p) => {
                         const on = (liq.pcts || []).map(Number).includes(p);
@@ -1166,13 +1171,19 @@ export default function Scanner() {
                       Error: {liq.meta.error}
                     </div>
                   ) : !liq.enabled ? (
-                    <div className="mono text-[10px] text-zinc-400 p-2">Turn ON to aggregate order-book walls from 7 exchanges on the top-volume coins.</div>
+                    <div className="mono text-[10px] text-zinc-400 p-2">Turn ON to predict liquidation levels from live futures data (OI, funding, long/short ratio) across 5 exchanges.</div>
                   ) : liq.rows.length === 0 ? (
-                    <div className="mono text-[10px] text-zinc-400 p-2">Scanning top coins across 7 exchanges… levels appear as they load.</div>
+                    <div className="mono text-[10px] text-zinc-400 p-2">Computing predicted liquidations across 5 exchanges… levels appear as they load.</div>
                   ) : (
                     <div className="space-y-1.5" data-testid="liq-rows">
                       {liq.rows.map((r) => {
                         const fi = (n) => n == null ? "—" : n >= 1e9 ? "$" + (n / 1e9).toFixed(2) + "B" : n >= 1e6 ? "$" + (n / 1e6).toFixed(2) + "M" : n >= 1e3 ? "$" + (n / 1e3).toFixed(1) + "K" : "$" + Math.round(n);
+                        const lvl = (x, dir) => (
+                          <div key={x.pct} className="flex items-center justify-between leading-tight">
+                            <span className="mono text-[10px] text-zinc-800">{x.magnet ? "🔥 " : ""}{dir === "up" ? "+" : "−"}{x.pct}% <span className="text-zinc-400">{x.price}</span></span>
+                            <span className="mono text-[10px] font-semibold text-zinc-900">{fi(x.usd)}{x.histScore > 0 ? <span className="ml-1 text-[8px] font-normal text-[#0E7490]" title={`Liquidated ${x.hits}x before · ${fi(x.histTotal)} total`}>HS {x.histScore}</span> : null}</span>
+                          </div>
+                        );
                         return (
                           <div key={r.symbol} data-testid={`liq-row-${r.base}`} className="border border-zinc-200 p-2">
                             <div className="flex items-center justify-between">
@@ -1181,19 +1192,15 @@ export default function Scanner() {
                                 {r.signal === "long" ? "LONG ↑" : "SHORT ↓"}
                               </span>
                             </div>
-                            <div className="mono text-[9px] text-zinc-400 mt-0.5">price {r.current}{r.sources ? ` · ${r.sources}/7 exch` : ""}</div>
-                            <div className="mt-1 grid grid-cols-2 gap-2">
-                              <div data-testid={`liq-above-${r.base}`}>
-                                <div className="mono text-[8px] uppercase tracking-wider text-[#FF3B30]">Upper (sell wall)</div>
-                                {r.above ? (
-                                  <div className="mono text-[10px] text-zinc-800 leading-tight">{r.above.price} <span className="text-[#FF3B30] font-bold">+{r.above.distPct.toFixed(2)}%</span><br /><span className="text-[9px] text-zinc-500">{fi(r.above.usd)}</span></div>
-                                ) : <div className="mono text-[10px] text-zinc-300">none</div>}
+                            <div className="mono text-[9px] text-zinc-400 mt-0.5">price {r.price}{r.sources ? ` · ${r.sources}/5 exch` : ""}</div>
+                            <div className="mt-1.5 space-y-1">
+                              <div data-testid={`liq-up-${r.base}`}>
+                                <div className="mono text-[8px] uppercase tracking-wider text-[#FF3B30] mb-0.5">Liq Up · SHORTs at risk</div>
+                                {r.up && r.up.length ? r.up.map((x) => lvl(x, "up")) : <div className="mono text-[9px] text-zinc-300">none in range</div>}
                               </div>
-                              <div data-testid={`liq-below-${r.base}`}>
-                                <div className="mono text-[8px] uppercase tracking-wider text-[#00A004]">Lower (buy wall)</div>
-                                {r.below ? (
-                                  <div className="mono text-[10px] text-zinc-800 leading-tight">{r.below.price} <span className="text-[#00A004] font-bold">-{r.below.distPct.toFixed(2)}%</span><br /><span className="text-[9px] text-zinc-500">{fi(r.below.usd)}</span></div>
-                                ) : <div className="mono text-[10px] text-zinc-300">none</div>}
+                              <div data-testid={`liq-down-${r.base}`} className="pt-1 border-t border-zinc-100">
+                                <div className="mono text-[8px] uppercase tracking-wider text-[#00A004] mb-0.5">Liq Down · LONGs at risk</div>
+                                {r.down && r.down.length ? r.down.map((x) => lvl(x, "down")) : <div className="mono text-[9px] text-zinc-300">none in range</div>}
                               </div>
                             </div>
                           </div>
@@ -1202,7 +1209,7 @@ export default function Scanner() {
                     </div>
                   )}
                   <div className="mono text-[8px] leading-relaxed text-zinc-400">
-                    Levels are the largest resting order-book walls aggregated across Binance, Bybit, Gate.io, Bitget, BingX, Coinbase &amp; Crypto.com — USD size + % distance. Nearest level sets the read: upper nearer → LONG, lower nearer → SHORT. Display only.
+                    PREDICTED liquidations (before they happen) from free futures data — Open Interest, funding, long/short &amp; top-trader ratio, taker flow — across Binance, Bybit, Gate.io, Bitget &amp; BingX. OI is spread over 5–100x leverage tiers (non-equal), tilted by funding/top-trader/taker, then boosted by the History Diary (🔥 = repeat magnet zone, HS = History Score). Nearest level wins → upper nearer LONG, lower nearer SHORT. Display only.
                   </div>
                 </div>
               ) : alertHistory.length === 0 ? (
