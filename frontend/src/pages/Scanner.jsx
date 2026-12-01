@@ -436,6 +436,7 @@ export default function Scanner() {
         setBotPositions(new Set((data.openPositions || []).map((p) => p.symbol)));
         setLiq({ enabled: !!data.liqEnabled, meta: { ...(data.liqMeta || {}), histConnected: !!(data.liqHist && data.liqHist.connected) },
                  histTotal: (data.liqHist && data.liqHist.total) || 0,
+                 histSources: (data.liqHist && data.liqHist.sources) || {},
                  rows: data.liquidations || [], pcts: (data.config && data.config.liqRangePcts) || [] });
       } catch {}
     };
@@ -1143,7 +1144,7 @@ export default function Scanner() {
                   </div>
                   <div className="flex items-center justify-between">
                     <span className="mono text-[9px] uppercase tracking-wider text-[#0E7490] font-bold">● PREDICTED LIQ · before it happens</span>
-                    <span data-testid="liq-hist-status" className="mono text-[8px] text-zinc-400">History Diary: {(liq.meta && liq.meta.histConnected) ? "live" : "reconnecting"} · {liq.histTotal != null ? liq.histTotal.toLocaleString() : 0} events</span>
+                    <span data-testid="liq-hist-status" className="mono text-[8px] text-zinc-400">Diary {liq.histTotal != null ? liq.histTotal.toLocaleString() : 0} · {["binance", "bybit", "bitget", "gate"].filter((x) => liq.histSources && liq.histSources[x]).join(" ") || "connecting…"}</span>
                   </div>
                   <div>
                     <div className="mono text-[9px] uppercase tracking-wider text-zinc-500 mb-1">Price levels (% from price)</div>

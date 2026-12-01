@@ -242,7 +242,8 @@ BOT = {
     "checkpoints": {},      # symbol -> CHECKPOINT hold (samples Buy/Sell% before arming straddle)
     "liq": {},              # symbol -> predicted liquidation map {price, up, down, signal, ts}
     "liqMeta": {"error": None, "ts": 0.0, "symbols": 0, "exchanges": 0},
-    "liqHist": {"connected": False, "count": 0, "lastTs": 0.0, "total": 0},
+    "liqHist": {"connected": False, "count": 0, "lastTs": 0.0, "total": 0,
+                "sources": {"binance": False, "bybit": False, "bitget": False, "gate": False}},
     "binWs": {"connected": False, "lastEventTs": 0.0, "reconnects": 0, "listenKey": None},
     "autoTpSl": {},         # position key -> auto TP/SL record (attached / external)
     "autoTrail": {},        # position key -> All-Positions Smart Trailing TP state (external)
@@ -2521,56 +2522,192 @@ async def _history_score(coin, price):
     return out
 
 
+_GATE_MULT = {}  # gate contract -> quanto_multiplier
+
+
+async def _record_liq(coin, symbol, price, side, usd, exchange):
+    """Insert one liquidation into the History Diary and bump counters."""
+    if price <= 0 or usd <= 0:
+        return
+    doc = {"coin": coin, "symbol": symbol, "ts": time.time(),
+           "date": datetime.now(timezone.utc).isoformat(),
+           "price": float(price), "side": side, "usd": float(usd), "exchange": exchange}
+    await db.liquidations.insert_one(doc)
+    h = BOT["liqHist"]
+    h["count"] += 1
+    h["total"] += 1
+    h["lastTs"] = time.time()
+
+
+def _liq_src(name, up):
+    BOT["liqHist"]["sources"][name] = up
+
+
+async def _liq_runner(name, coro_factory):
+    """Run one exchange recorder forever, reconnecting with backoff; never freezes."""
+    idx = 0
+    while True:
+        try:
+            await coro_factory()
+        except Exception as e:  # noqa: BLE001
+            logger.warning("liq diary %s: %s", name, str(e)[:120])
+        finally:
+            _liq_src(name, False)
+        wait = _BIN_WS_BACKOFF[min(idx, len(_BIN_WS_BACKOFF) - 1)]
+        idx += 1
+        await asyncio.sleep(wait + random.random() * 0.5)
+
+
+def _liq_top_symbols(n=40):
+    ranked = sorted(STATE["latest"].items(), key=lambda kv: (kv[1] or {}).get("quoteVol", 0), reverse=True)
+    return [s for s, _ in ranked[:n] if s.endswith(QUOTE)]
+
+
 async def liq_history_ws():
-    """Record EVERY Binance futures liquidation in real-time into MongoDB (the History Diary).
-    Binance's !forceOrder@arr all-market stream = realised liquidations AS THEY HAPPEN; used ONLY to
-    build history (never for live prediction). Reconnects forever with backoff so it never freezes.
-    NOTE: free APIs can't backfill old liquidations, so the diary grows from first run onward."""
+    """Launch the History Diary recorders for ALL exchanges that expose a FREE public liquidation feed
+    (Binance, Bybit, Bitget, Gate.io) in parallel, writing realised liquidations into MongoDB as they
+    happen. BingX has no public liquidation stream, so it's not a source. Used ONLY to build history
+    (magnet zones / History Score) — never for the live prediction. Can't backfill old data on free
+    APIs, so the diary grows from first run onward."""
     try:
-        import websockets  # noqa: PLC0415
+        import websockets  # noqa: PLC0415,F401
     except Exception as e:  # noqa: BLE001
-        logger.error("liq history ws: websockets unavailable (%s)", e)
+        logger.error("liq diary: websockets unavailable (%s)", e)
         return
     try:
         BOT["liqHist"]["total"] = await db.liquidations.count_documents({})
     except Exception:  # noqa: BLE001
         pass
-    url = f"{BIN_FSTREAM_WS}/!forceOrder@arr"
-    idx = 0
-    while True:
-        try:
-            async with websockets.connect(url, ping_interval=20, ping_timeout=20, close_timeout=5, max_size=2 ** 20) as ws:
-                BOT["liqHist"]["connected"] = True
-                idx = 0
-                logger.info("liq history ws connected (!forceOrder@arr)")
-                async for raw in ws:
-                    try:
-                        o = (json.loads(raw) or {}).get("o") or {}
-                        sym = o.get("s")
-                        if not sym or not sym.endswith(QUOTE):
-                            continue
-                        price = float(o.get("ap") or o.get("p") or 0)
-                        qty = float(o.get("q") or 0)
-                        if price <= 0 or qty <= 0:
-                            continue
-                        # forceOrder side SELL = a LONG was liquidated; BUY = a SHORT was liquidated
-                        side = "long" if o.get("S") == "SELL" else "short"
-                        doc = {"coin": sym[:-len(QUOTE)], "symbol": sym, "ts": time.time(),
-                               "date": datetime.now(timezone.utc).isoformat(),
-                               "price": price, "side": side, "usd": price * qty, "exchange": "binance"}
-                        await db.liquidations.insert_one(doc)
-                        BOT["liqHist"]["count"] += 1
-                        BOT["liqHist"]["total"] += 1
-                        BOT["liqHist"]["lastTs"] = time.time()
-                    except Exception:  # noqa: BLE001
+    await asyncio.gather(
+        _liq_runner("binance", _rec_binance),
+        _liq_runner("bybit", _rec_bybit),
+        _liq_runner("bitget", _rec_bitget),
+        _liq_runner("gate", _rec_gate),
+    )
+
+
+async def _rec_binance():
+    import websockets  # noqa: PLC0415
+    async with websockets.connect(f"{BIN_FSTREAM_WS}/!forceOrder@arr", ping_interval=20, ping_timeout=20, close_timeout=5, max_size=2 ** 20) as ws:
+        _liq_src("binance", True)
+        logger.info("liq diary binance connected")
+        async for raw in ws:
+            try:
+                o = (json.loads(raw) or {}).get("o") or {}
+                sym = o.get("s")
+                if not sym or not sym.endswith(QUOTE):
+                    continue
+                price = float(o.get("ap") or o.get("p") or 0)
+                qty = float(o.get("q") or 0)
+                # forceOrder side SELL = a LONG was liquidated; BUY = a SHORT was liquidated
+                side = "long" if o.get("S") == "SELL" else "short"
+                await _record_liq(sym[:-len(QUOTE)], sym, price, side, price * qty, "binance")
+            except Exception:  # noqa: BLE001
+                continue
+
+
+async def _rec_bitget():
+    """Bitget v3 UTA all-market liquidation (single subscription, no symbol list).
+    side 'buy' = long liquidated, 'sell' = short liquidated. amount is in base."""
+    import websockets  # noqa: PLC0415
+    async with websockets.connect("wss://ws.bitget.com/v3/ws/public", ping_interval=20, ping_timeout=20, close_timeout=5, max_size=2 ** 20) as ws:
+        await ws.send(json.dumps({"op": "subscribe", "args": [{"instType": "usdt-futures", "topic": "liquidation"}]}))
+        _liq_src("bitget", True)
+        logger.info("liq diary bitget connected")
+        async for raw in ws:
+            try:
+                m = json.loads(raw)
+                if m.get("arg", {}).get("topic") != "liquidation" or not m.get("data"):
+                    continue
+                for d in m["data"]:
+                    sym = d.get("symbol") or ""
+                    if not sym.endswith(QUOTE):
                         continue
+                    price = float(d.get("price") or 0)
+                    amt = float(d.get("amount") or 0)
+                    side = "long" if d.get("side") == "buy" else "short"
+                    await _record_liq(sym[:-len(QUOTE)], sym, price, side, price * amt, "bitget")
+            except Exception:  # noqa: BLE001
+                continue
+
+
+async def _rec_bybit():
+    """Bybit allLiquidation.{symbol} for the top-volume coins (resubscribed on each reconnect).
+    S 'Buy' = long liquidated, 'Sell' = short liquidated. v = size (base), p = bankruptcy price."""
+    import websockets  # noqa: PLC0415
+    for _ in range(20):
+        if len(_liq_top_symbols(40)) >= 20:
+            break
+        await asyncio.sleep(1.0)
+    syms = _liq_top_symbols(40) or ["BTCUSDT", "ETHUSDT", "SOLUSDT"]
+    async with websockets.connect("wss://stream.bybit.com/v5/public/linear", ping_interval=20, ping_timeout=20, close_timeout=5, max_size=2 ** 20) as ws:
+        for i in range(0, len(syms), 10):
+            await ws.send(json.dumps({"op": "subscribe", "args": [f"allLiquidation.{s}" for s in syms[i:i + 10]]}))
+        _liq_src("bybit", True)
+        logger.info("liq diary bybit connected (%d syms)", len(syms))
+        async for raw in ws:
+            try:
+                m = json.loads(raw)
+                if not str(m.get("topic", "")).startswith("allLiquidation") or not m.get("data"):
+                    continue
+                for d in m["data"]:
+                    sym = d.get("s") or ""
+                    if not sym.endswith(QUOTE):
+                        continue
+                    price = float(d.get("p") or 0)
+                    v = float(d.get("v") or 0)
+                    side = "long" if d.get("S") == "Buy" else "short"
+                    await _record_liq(sym[:-len(QUOTE)], sym, price, side, price * v, "bybit")
+            except Exception:  # noqa: BLE001
+                continue
+
+
+async def _rec_gate():
+    """Gate.io futures.public_liquidates for the top-volume coins. size is in CONTRACTS, so USD =
+    |size| * quanto_multiplier * price (multipliers fetched once). side is inferred from size sign
+    (not critical: magnet zones use price + USD only)."""
+    import websockets  # noqa: PLC0415
+    if not _GATE_MULT:
+        try:
+            r = await app.state.http.get("https://api.gateio.ws/api/v4/futures/usdt/contracts", timeout=10)
+            for c in r.json():
+                _GATE_MULT[c.get("name")] = float(c.get("quanto_multiplier") or 0) or None
         except Exception as e:  # noqa: BLE001
-            logger.warning("liq history ws: %s", str(e)[:120])
-        finally:
-            BOT["liqHist"]["connected"] = False
-        wait = _BIN_WS_BACKOFF[min(idx, len(_BIN_WS_BACKOFF) - 1)]
-        idx += 1
-        await asyncio.sleep(wait + random.random() * 0.4)
+            logger.warning("gate multipliers: %s", e)
+    for _ in range(20):
+        if len(_liq_top_symbols(40)) >= 20:
+            break
+        await asyncio.sleep(1.0)
+    bases = [s[:-len(QUOTE)] for s in (_liq_top_symbols(40) or ["BTCUSDT", "ETHUSDT", "SOLUSDT"])]
+    contracts = [f"{b}_USDT" for b in bases]
+    async with websockets.connect("wss://fx-ws.gateio.ws/v4/ws/usdt", ping_interval=20, ping_timeout=20, close_timeout=5, max_size=2 ** 20) as ws:
+        await ws.send(json.dumps({"time": int(time.time()), "channel": "futures.public_liquidates",
+                                  "event": "subscribe", "payload": contracts}))
+        _liq_src("gate", True)
+        logger.info("liq diary gate connected (%d contracts)", len(contracts))
+        async for raw in ws:
+            try:
+                m = json.loads(raw)
+                if m.get("channel") != "futures.public_liquidates" or m.get("event") != "update":
+                    continue
+                res = m.get("result")
+                rows = res if isinstance(res, list) else [res]
+                for d in rows:
+                    if not isinstance(d, dict):
+                        continue
+                    contract = d.get("contract") or ""
+                    if not contract.endswith("_USDT"):
+                        continue
+                    price = float(d.get("price") or d.get("fill_price") or 0)
+                    size = float(d.get("size") or 0)
+                    mult = _GATE_MULT.get(contract)
+                    if not mult or price <= 0 or size == 0:
+                        continue
+                    side = "short" if size > 0 else "long"
+                    base = contract[:-5]
+                    await _record_liq(base, base + QUOTE, price, side, abs(size) * mult * price, "gate")
+            except Exception:  # noqa: BLE001
+                continue
 
 
 def _liq_signal(up, down):
@@ -3453,7 +3590,7 @@ def _bot_status():
         ],
         "liqEnabled": BOT["config"].get("liqEnabled", False),
         "liqMeta": BOT["liqMeta"],
-        "liqHist": BOT["liqHist"],
+        "liqHist": {**BOT["liqHist"], "connected": any(BOT["liqHist"]["sources"].values())},
         "liquidations": sorted(
             [{"symbol": sym, "base": sym[: -len(QUOTE)] if sym.endswith(QUOTE) else sym,
               "price": r["price"], "up": r["up"], "down": r["down"],
