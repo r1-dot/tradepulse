@@ -2624,9 +2624,9 @@ async def _rec_bitget():
                     if not sym.endswith(QUOTE):
                         continue
                     price = float(d.get("price") or 0)
-                    amt = float(d.get("amount") or 0)
+                    amt = float(d.get("amount") or 0)  # Bitget WS 'amount' is already USDT notional
                     side = "long" if d.get("side") == "buy" else "short"
-                    await _record_liq(sym[:-len(QUOTE)], sym, price, side, price * amt, "bitget")
+                    await _record_liq(sym[:-len(QUOTE)], sym, price, side, amt, "bitget")
             except Exception:  # noqa: BLE001
                 continue
 
@@ -3634,6 +3634,58 @@ def _bot_status():
 @api_router.get("/bot/status")
 async def bot_status():
     return _bot_status()
+
+
+_ZONES_CACHE = {"ts": 0.0, "data": None}
+_LN_ZONE = 0.0049875415  # ln(1.005) -> ~0.5% relative price buckets
+
+
+@api_router.get("/bot/liq-zones")
+async def bot_liq_zones():
+    """Diary Dashboard: biggest recorded liquidation ZONES per coin (from db.liquidations).
+    Groups realised liquidations into ~0.5% price buckets, summed by $. Cached ~20s."""
+    now = time.time()
+    if _ZONES_CACHE["data"] is not None and (now - _ZONES_CACHE["ts"]) < 20.0:
+        return _ZONES_CACHE["data"]
+    coins = []
+    try:
+        pipeline = [
+            {"$match": {"usd": {"$gt": 0}, "price": {"$gt": 0}}},
+            {"$group": {
+                "_id": {"coin": "$coin", "b": {"$floor": {"$divide": [{"$ln": "$price"}, _LN_ZONE]}}},
+                "total": {"$sum": "$usd"}, "hits": {"$sum": 1},
+                "bigHits": {"$sum": {"$cond": [{"$gte": ["$usd", HIST_BIG_USD]}, 1, 0]}},
+                "longUsd": {"$sum": {"$cond": [{"$eq": ["$side", "long"]}, "$usd", 0]}},
+                "shortUsd": {"$sum": {"$cond": [{"$eq": ["$side", "short"]}, "$usd", 0]}},
+                "price": {"$avg": "$price"}, "lastTs": {"$max": "$ts"},
+            }},
+            {"$sort": {"total": -1}},
+            {"$group": {
+                "_id": "$_id.coin", "coinTotal": {"$sum": "$total"},
+                "zones": {"$push": {"price": "$price", "total": "$total", "hits": "$hits",
+                                    "bigHits": "$bigHits", "longUsd": "$longUsd",
+                                    "shortUsd": "$shortUsd", "lastTs": "$lastTs"}},
+            }},
+            {"$sort": {"coinTotal": -1}},
+            {"$limit": 30},
+        ]
+        async for r in db.liquidations.aggregate(pipeline):
+            zones = []
+            for z in r["zones"][:3]:
+                zones.append({
+                    "price": _fmt_px(z["price"]), "total": z["total"], "hits": z["hits"],
+                    "bigHits": z["bigHits"], "magnet": z["bigHits"] >= 3,
+                    "longUsd": z["longUsd"], "shortUsd": z["shortUsd"],
+                    "ageSec": round(now - z["lastTs"]),
+                })
+            coins.append({"coin": r["_id"], "coinTotal": r["coinTotal"], "zones": zones})
+    except Exception as e:  # noqa: BLE001
+        logger.warning("liq-zones: %s", e)
+    out = {"total": BOT["liqHist"]["total"], "sources": BOT["liqHist"]["sources"], "coins": coins}
+    _ZONES_CACHE["ts"] = now
+    _ZONES_CACHE["data"] = out
+    return out
+
 
 
 @api_router.post("/bot/config")

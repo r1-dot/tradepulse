@@ -101,6 +101,16 @@ export default function Scanner() {
   const [onlyStarred, setOnlyStarred] = useState(false);
   const [historyView, setHistoryView] = useState("log"); // "log" | "token" | "liq"
   const [liq, setLiq] = useState({ enabled: false, meta: {}, rows: [], pcts: [] });
+  const [liqSub, setLiqSub] = useState("predicted"); // "predicted" | "diary"
+  const [zones, setZones] = useState({ coins: [], total: 0 });
+  useEffect(() => {
+    if (historyView !== "liq" || liqSub !== "diary") return;
+    let active = true;
+    const load = async () => { try { const { data } = await axios.get(`${API}/bot/liq-zones`); if (active) setZones(data || { coins: [] }); } catch {} };
+    load();
+    const id = setInterval(load, 10000);
+    return () => { active = false; clearInterval(id); };
+  }, [historyView, liqSub]);
 
   const sidRef = useRef(Math.random().toString(36).slice(2) + Date.now().toString(36));
   const rowMapRef = useRef(new Map());
@@ -1146,6 +1156,52 @@ export default function Scanner() {
                     <span className="mono text-[9px] uppercase tracking-wider text-[#0E7490] font-bold">● PREDICTED LIQ · before it happens</span>
                     <span data-testid="liq-hist-status" className="mono text-[8px] text-zinc-400">Diary {liq.histTotal != null ? liq.histTotal.toLocaleString() : 0} · {["binance", "bybit", "bitget", "gate"].filter((x) => liq.histSources && liq.histSources[x]).join(" ") || "connecting…"}</span>
                   </div>
+                  <div className="flex gap-1" data-testid="liq-subtabs">
+                    {[["predicted", "Predicted Map"], ["diary", "Diary Zones"]].map(([k, label]) => (
+                      <button key={k} data-testid={`liq-sub-${k}`} onClick={() => setLiqSub(k)}
+                        className={`mono flex-1 border py-1 text-[10px] font-bold uppercase tracking-wider transition-colors ${liqSub === k ? "border-[#0E7490] bg-[#0E7490] text-white" : "border-zinc-300 text-zinc-500 hover:border-[#0E7490]"}`}>
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                  {liqSub === "diary" ? (
+                    <div data-testid="liq-diary">
+                      <div className="mono text-[9px] uppercase tracking-wider text-zinc-500 mb-1.5">Biggest recorded liquidation zones (per coin)</div>
+                      {(!zones.coins || zones.coins.length === 0) ? (
+                        <div className="mono text-[10px] text-zinc-400 p-2">No liquidations recorded yet. Zones build as real liquidations stream in from Binance, Bybit, Bitget &amp; Gate.io.</div>
+                      ) : (
+                        <div className="space-y-1.5" data-testid="liq-diary-rows">
+                          {zones.coins.map((c) => {
+                            const fi = (n) => n == null ? "—" : n >= 1e9 ? "$" + (n / 1e9).toFixed(2) + "B" : n >= 1e6 ? "$" + (n / 1e6).toFixed(2) + "M" : n >= 1e3 ? "$" + (n / 1e3).toFixed(1) + "K" : "$" + Math.round(n);
+                            const ago = (s) => s == null ? "" : s < 90 ? "just now" : s < 3600 ? Math.round(s / 60) + "m ago" : s < 86400 ? Math.round(s / 3600) + "h ago" : Math.round(s / 86400) + "d ago";
+                            return (
+                              <div key={c.coin} data-testid={`liq-zone-${c.coin}`} className="border border-zinc-200 p-2">
+                                <div className="flex items-center justify-between">
+                                  <span className="font-heading text-[12px] font-bold text-zinc-900">{c.coin}<span className="mono text-[9px] font-normal text-zinc-400">USDT</span></span>
+                                  <span className="mono text-[9px] text-zinc-400">total {fi(c.coinTotal)}</span>
+                                </div>
+                                <div className="mt-1 space-y-0.5">
+                                  {c.zones.map((z, i) => {
+                                    const longLead = z.longUsd >= z.shortUsd;
+                                    const pct = z.longUsd + z.shortUsd > 0 ? Math.round((longLead ? z.longUsd : z.shortUsd) / (z.longUsd + z.shortUsd) * 100) : 0;
+                                    return (
+                                      <div key={i} className="flex items-center justify-between leading-tight">
+                                        <span className="mono text-[10px] text-zinc-800">{z.magnet ? "🔥 " : ""}{z.price} <span className="text-[8px] text-zinc-400">{z.hits}× · {ago(z.ageSec)}</span></span>
+                                        <span className="mono text-[10px] font-semibold text-zinc-900">{fi(z.total)} <span className={`text-[8px] font-normal ${longLead ? "text-[#00A004]" : "text-[#FF3B30]"}`}>{pct}% {longLead ? "LONG" : "SHORT"}</span></span>
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                      <div className="mono text-[8px] leading-relaxed text-zinc-400 mt-1.5">
+                        Real liquidations recorded live from Binance, Bybit, Bitget &amp; Gate.io, grouped into ~0.5% price zones. 🔥 = a repeat magnet zone (3+ big hits). The side % shows whether longs or shorts got liquidated most in that zone.
+                      </div>
+                    </div>
+                  ) : (<>
                   <div>
                     <div className="mono text-[9px] uppercase tracking-wider text-zinc-500 mb-1">Price levels (% from price)</div>
                     <div className="grid grid-cols-5 gap-1.5" data-testid="liq-pcts">
@@ -1212,6 +1268,7 @@ export default function Scanner() {
                   <div className="mono text-[8px] leading-relaxed text-zinc-400">
                     PREDICTED liquidations (before they happen) from free futures data — Open Interest, funding, long/short &amp; top-trader ratio, taker flow — across Binance, Bybit, Gate.io, Bitget &amp; BingX. OI is spread over 5–100x leverage tiers (non-equal), tilted by funding/top-trader/taker, then boosted by the History Diary (🔥 = repeat magnet zone, HS = History Score). Nearest level wins → upper nearer LONG, lower nearer SHORT. Display only.
                   </div>
+                  </>)}
                 </div>
               ) : alertHistory.length === 0 ? (
                 <div data-testid="history-empty" className="flex h-40 items-center justify-center px-6 text-center mono text-[12px] text-zinc-400">
