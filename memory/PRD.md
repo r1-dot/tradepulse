@@ -320,6 +320,14 @@ Scan all ~669 Binance USDT tokens across 15 timeframes (1s, 5s, 15s, 30s, 1m, 5m
 - Verified: slip OFF→0.0 / ON→0.0005; 55 order-path unit tests pass; toggle renders OFF by default.
 
 
+## Feature (2026-12-02) — Alert Log is restricted to starred coins
+- Only coins the user has **starred** on the dashboard appear as alerts in the Alert History **Log** (and the By-token / PDF views that derive from it). Non-starred coins no longer log alerts.
+- Scope rule (mirrors existing bot-feed logic): when ≥1 coin is starred, every `setAlertHistory` push is filtered to starred symbols; when nothing is starred, all alerts log (unchanged). Applies to all 5 alert kinds (threshold, algo, volume, volume-seed, flip).
+- Impl: `/app/frontend/src/pages/Scanner.jsx` — the 5 identical log pushes now read `cfg.current.starred` and filter `entries` before prepending. `starred` = localStorage Set `tradepulse.starred`, toggled per row via `star-{symbol}`.
+- Verified in browser: starred only EVAAUSDT, armed ≥$100M vol (54 qualifiers) → log had exactly 1 entry (EVAAUSDT); all non-starred excluded.
+- Note: dashboard toasts/beeps still fire for all alerts (not gated) — only the Log panel is filtered, per request.
+
+
 ## Feature (2026-11-29) — PREDICTED Liquidation Map (replaces order-book-wall "Liquidation" tab)
 - Alert History → "Predicted Liq Map" tab. Estimates where leveraged positions WILL be liquidated BEFORE it happens (NOT realised liquidations, NOT order-book walls, NOT Coinglass). Per top-volume coin shows LIQ UP (SHORTs at risk, above) and LIQ DOWN (LONGs at risk, below) at the selected % levels, each with combined $ + History Score + 🔥 magnet. Signal: nearest level wins (upper nearer → LONG, lower nearer → SHORT; tie → bigger $). Display only.
 - Data (FREE, no key): `liq_predict.py` fetches from 5 futures exchanges — Binance (via www.binance.com proxy: /fapi/v1/openInterest, premiumIndex, /futures/data/globalLongShortAccountRatio + topLongShortAccountRatio + takerlongshortRatio), Bybit (v5 tickers + account-ratio), Gate.io (futures contract_stats + contracts), Bitget (v2 mix ticker), BingX (swap openInterest + premiumIndex). Coinbase & Crypto.com excluded (no free perps data). In preview Bybit is 403 → ~4/5 respond; all 5 on the VPS.

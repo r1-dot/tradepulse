@@ -216,7 +216,7 @@ export default function Scanner() {
                 volume: r.quoteVol, tradeVol: r.tradeVol, ts: now,
               };
             });
-            setAlertHistory((prev) => [...entries, ...prev].slice(0, 300));
+            setAlertHistory((prev) => { const sset = cfg.current.starred; const keep = (sset && sset.size) ? entries.filter((e) => sset.has(e.symbol)) : entries; return keep.length ? [...keep, ...prev].slice(0, 300) : prev; });
             crossed.slice(0, 3).forEach((sym) => {
               const r = rows.find((x) => x.symbol === sym);
               toast(`${r.base}/USDT crossed ${th} trades`, {
@@ -270,7 +270,7 @@ export default function Scanner() {
                 reason: `${r.algoBurst >= 99 ? "99+" : r.algoBurst.toFixed(1)}× normal rate · ~$${Math.round(r.algoAvg)}/trade`,
               };
             });
-            setAlertHistory((prev) => [...entries, ...prev].slice(0, 300));
+            setAlertHistory((prev) => { const sset = cfg.current.starred; const keep = (sset && sset.size) ? entries.filter((e) => sset.has(e.symbol)) : entries; return keep.length ? [...keep, ...prev].slice(0, 300) : prev; });
             newly.slice(0, 3).forEach((sym) => {
               const r = rows.find((x) => x.symbol === sym);
               toast(`${r.base}/USDT — algo activity`, {
@@ -306,7 +306,7 @@ export default function Scanner() {
               volume: r.quoteVol, tradeVol: r.tradeVol, threshold: vth, ts: now,
               reason: `above ${label} 24h volume`,
             }));
-            setAlertHistory((prev) => [...entries, ...prev].slice(0, 300));
+            setAlertHistory((prev) => { const sset = cfg.current.starred; const keep = (sset && sset.size) ? entries.filter((e) => sset.has(e.symbol)) : entries; return keep.length ? [...keep, ...prev].slice(0, 300) : prev; });
             if (!cfg.current.muted) beep();
             toast(`${qualifiers.length} pairs above ${label} volume`, {
               description: `Top: ${qualifiers.slice(0, 3).map((r) => r.base).join(", ")}`,
@@ -332,7 +332,7 @@ export default function Scanner() {
                 reason: `24h volume crossed ${label}`,
               };
             });
-            setAlertHistory((prev) => [...entries, ...prev].slice(0, 300));
+            setAlertHistory((prev) => { const sset = cfg.current.starred; const keep = (sset && sset.size) ? entries.filter((e) => sset.has(e.symbol)) : entries; return keep.length ? [...keep, ...prev].slice(0, 300) : prev; });
             newly.slice(0, 3).forEach((sym) => {
               const r = rows.find((x) => x.symbol === sym);
               toast(`${r.base}/USDT — volume > ${label}`, {
@@ -375,7 +375,7 @@ export default function Scanner() {
               volume: r.quoteVol, tradeVol: r.tradeVol, ts: now,
               reason: `flipped to ${r.side === "buy" ? "buying" : "selling"}`,
             }));
-            setAlertHistory((prev) => [...entries, ...prev].slice(0, 300));
+            setAlertHistory((prev) => { const sset = cfg.current.starred; const keep = (sset && sset.size) ? entries.filter((e) => sset.has(e.symbol)) : entries; return keep.length ? [...keep, ...prev].slice(0, 300) : prev; });
             flips.slice(0, 3).forEach((r) => {
               toast(`${r.base}/USDT flipped to ${r.side === "buy" ? "BUYING" : "SELLING"}`, {
                 description: `${withCommas(r.trades)} trades in ${cfg.current.timeframe}`,
